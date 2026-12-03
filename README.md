@@ -1,1 +1,5 @@
-# homedeck-firmware
+# HomeDeck 固件发布
+
+HomeDeck 是为 7 寸家庭中控屏打造的固件，连接你自己的 Home Assistant。
+
+本仓库只发布固件安装包与版本清单，供屏的后台检查更新时下载。固件包可自由下载，使用需凭机器码领取激活码。
