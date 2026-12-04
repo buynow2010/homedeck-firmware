@@ -321,6 +321,11 @@ class Telnet:
         # 2 已见 IAC+命令、等选项字节 / 3 子协商内 / 4 子协商内见 IAC
         self._iac_state = 0
         self._iac_cmd = 0
+        # ANSI CSI 剥除状态（跨 recv 块保持，第三十六棒）：0 普通 /
+        # 1 已见 ESC / 2 CSI 内（等终结字节）；_csi_held 暂存正在读
+        # 的序列字节，形态不成立时原样吐回——不许错杀正常文本。
+        self._csi_state = 0
+        self._csi_held = bytearray()
 
     def _feed(self, data):
         """消费一段原始字节：协商序列逐条应答并剥离（DO->WONT、
@@ -357,7 +362,62 @@ class Telnet:
                     self._iac_state = 4
             else:  # st == 4：子协商里的 IAC 之后
                 self._iac_state = 0 if b == SE else 3
-        self.buf += bytes(out)
+        self.buf += self._strip_csi(bytes(out))
+
+    def _strip_csi(self, data):
+        """剥除 ANSI CSI 序列（颜色、清行、光标移动等），返回剩下
+        的字节。真机 tty 上 `ls` 的输出带颜色码（第三十六棒字节
+        级实证：`\\x1b[1;32mgpio83feed.sh\\x1b[0m    \\x1b[0;0m
+        wpa_backup.conf\\x1b[0m`——可执行粗绿、普通文件 0;0m），
+        文件名带着转义码进解析，状态分类的集合比对全灭，一台特
+        征全对的清机机被误判 unknown、STEP 1 停摆（第三轮真机
+        模拟实证）。剥除放在读入层——协商剥离之后、进 buf 之前，
+        所有探针 / run() / 登录同步一并受益，不必逐处清洗。
+
+        严格形态（ECMA-48 CSI）：ESC [ + 参数字节 0x30-0x3F 若干
+        + 中间字节 0x20-0x2F 若干 + 终结字节 0x40-0x7E 一个。状
+        态跨 recv 块保持（序列可被 TCP 分片从中间切开，半条序列
+        暂存等下一块）；ESC 后不跟 `[`、或序列中途出现形态外的
+        字节 -> 暂存字节原样吐回、当前字节按普通字节重处理——
+        宁可多留，不可错杀正常文本（含裸 ESC 的普通输出）。"""
+        res = bytearray()
+        for b in data:
+            st = self._csi_state
+            if st == 0:
+                if b == 0x1B:
+                    self._csi_state = 1
+                    self._csi_held = bytearray([b])
+                else:
+                    res.append(b)
+            elif st == 1:
+                if b == 0x5B:                    # '['：CSI 成立
+                    self._csi_state = 2
+                    self._csi_held.append(b)
+                else:
+                    res += self._csi_held        # 不是 CSI：吐回 ESC
+                    self._csi_held = bytearray()
+                    self._csi_state = 0
+                    if b == 0x1B:
+                        self._csi_state = 1
+                        self._csi_held = bytearray([b])
+                    else:
+                        res.append(b)
+            else:                                # st == 2：CSI 内
+                if 0x30 <= b <= 0x3F or 0x20 <= b <= 0x2F:
+                    self._csi_held.append(b)     # 参数/中间字节
+                elif 0x40 <= b <= 0x7E:
+                    self._csi_held = bytearray()  # 终结字节：整段丢弃
+                    self._csi_state = 0
+                else:
+                    res += self._csi_held        # 形态外字节：吐回
+                    self._csi_held = bytearray()
+                    self._csi_state = 0
+                    if b == 0x1B:
+                        self._csi_state = 1
+                        self._csi_held = bytearray([b])
+                    else:
+                        res.append(b)
+        return bytes(res)
 
     def _fill(self, timeout):
         """读一段（至多等 timeout 秒）。读到任何字节（哪怕只是协商
@@ -499,11 +559,14 @@ class Telnet:
         strip），宁可多留不可错杀输出。另：login 的 READY 若
         因折行回显假命中而残留一行 __HD_READY__ 在输出头部，
         在这里丢掉。第 34 棒的粘连哨兵/无尾换行处理在
-        read_until 的切分层，本层不动、不得回归。
+        read_until 的切分层，本层不动、不得回归。第三十六棒：
+        兜底分支先削掉打头的空行再认提示符——提示符前垫着空行
+        时 startswith("# ") 落空、「# nx5」曾整段漏剥（发现探
+        针的 model 即如此带回了 `# ` 前缀）。
         """
         rest = Telnet._strip_echo(out, sent)
         if rest is None:
-            rest = out
+            rest = out.lstrip("\r\n")
             if rest.startswith("# "):
                 rest = rest[2:]
         lines = rest.splitlines()
@@ -1476,7 +1539,13 @@ def _probe_candidate(ip, port, signature, attempts, want_model,
             try:
                 rc, out = tn.run(probe, timeout=DISCOVERY_PROBE_TIMEOUT)
                 if rc == 0:
-                    model = out
+                    model = out.strip()
+                    # 第三十六棒：run() 输出在个别路径仍带 `# ` 提
+                    # 示符前缀（真机预检的发现成功行曾显示「# nx5」），
+                    # 返回前剥掉——want_model 比对与 DISCOVERY OK 的
+                    # 用户可见输出都干净。
+                    if model.startswith("# "):
+                        model = model[2:].strip()
             except TelnetError:
                 pass
         if want_model and (not model or want_model not in model):
