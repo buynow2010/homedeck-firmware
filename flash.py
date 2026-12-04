@@ -141,6 +141,11 @@ FINGERPRINT_PROBES = [
 # 对上、指纹不对一样拒。测试可用 --discovery-signature 注入。
 DISCOVERY_SIGNATURE = "NX5 login"
 
+# 发现探针单条命令的超时（秒）：登录已成立的真机对 model/ioctrl
+# 这类小探针都是秒回，8 秒绰绰有余；给坏候选封顶，别让一个坏候
+# 选在两条探针上各拖满 run() 默认的 30 秒（第三十四棒收紧）。
+DISCOVERY_PROBE_TIMEOUT = 8
+
 # 第 1 步状态判据（本机实证：第十七棒整机备份清单 + 第十八棒清除后
 # 状态复核）。开机入口 md5 两枚：v9.7-clean 是清机态的干净开机链，
 # v9.6 是旧栈/底座包的开机脚本；喂狗脚本已知 md5 与底座清单一致。
@@ -407,15 +412,30 @@ class Telnet:
         self.send_line(user)
         self.read_until(re.compile(rb"[Pp]assword:\s*$", re.M))
         self.send_line(password)
-        # sync on a sentinel so later run() parsing is deterministic
-        self.send_line("echo __HD_READY__")
+        # sync on a sentinel so later run() parsing is deterministic.
+        # 先补一个空行再打哨兵（与 run() 同理，第三十四棒）：登录
+        # 横幅/提示符不保证以换行收尾（终端回显关着时提示符就贴在
+        # 哨兵前面），空行先把残行收掉，__HD_READY__ 必在独立行，
+        # 行首锚定的正则才命得中。
+        self.send_line("echo; echo __HD_READY__")
         self.read_until(re.compile(rb"(?m)^__HD_READY__\s*$"), timeout=20)
 
     def run(self, cmd, timeout=30):
         """Run one command; returns (rc, output_text)."""
-        self.send_line("%s; echo __HD_END_$?" % cmd)
-        m, text = self.read_until(re.compile(rb"(?m)^__HD_END_(\d+)\s*$"),
-                                  timeout=timeout)
+        # 结束哨兵必须落在独立行：先把退出码存进 __hd_rc，补一个
+        # 空行收掉命令输出的残行，再打哨兵。没有这个空行时，输出
+        # 不带尾换行的命令（如 model 探针 cat /proc/device-tree/
+        # model，真机输出是裸 `nx5` 无换行）会把哨兵粘在输出尾行
+        # 上（`nx5__HD_END_0`），行首锚定的正则永不命中——等满
+        # 超时不说，哨兵迟到还会污染下一条命令的输出、全体错位
+        # （第三十四棒真机实证：发现第二层根因）。解析正则同时
+        # 放宽为「哨兵串 + 可选空白 + 行尾」：即使哨兵仍被粘连
+        # （如命令自己动了终端设置），match 起点之前就是完整输
+        # 出、残行不丢不串。回显的命令行里只有 `__HD_END_$` 字
+        # 面（$ 不是数字），不会误命中。
+        self.send_line("%s; __hd_rc=$?; echo; echo __HD_END_$__hd_rc" % cmd)
+        m, text = self.read_until(
+            re.compile(rb"__HD_END_(\d+)[ \t]*\r?\n"), timeout=timeout)
         rc = int(m.group(1))
         out = text.decode("utf-8", "replace")
         # drop the echoed command line (first line) if present
@@ -1375,7 +1395,7 @@ def _probe_candidate(ip, port, signature, attempts, want_model,
         probe = dict(FINGERPRINT_PROBES).get("model")
         if probe:
             try:
-                rc, out = tn.run(probe)
+                rc, out = tn.run(probe, timeout=DISCOVERY_PROBE_TIMEOUT)
                 if rc == 0:
                     model = out
             except TelnetError:
@@ -1387,7 +1407,8 @@ def _probe_candidate(ip, port, signature, attempts, want_model,
             got_md5 = ""
             if probe:
                 try:
-                    rc, out = tn.run(probe)
+                    rc, out = tn.run(probe,
+                                     timeout=DISCOVERY_PROBE_TIMEOUT)
                     if rc == 0:
                         got_md5 = _md5_of(out)
                 except TelnetError:
