@@ -85,6 +85,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1386,16 +1387,24 @@ def step4_switch(tn, ctx, shim_commands, step4_confirmed):
 
 
 def step5_verify(host, timeout_s, poll_s):
-    """验收：等屏切到 HomeDeck 后探活后台。脚本自己不重启设备。"""
+    """验收：等屏切到 HomeDeck 后探活后台。脚本自己不重启设备。
+
+    判活口径：后台有任何 HTTP 应答就算在岗，包括 401/403——未登录
+    时后台守卫本就该拒绝 /api/v2/meta，那是它在岗工作的证据。
+    2026-12-04 真机首刷第 5 步把 401 当「没应答」干等到超时误报
+    FAIL（后台其实好端端在岗），故改此口径。只有连接层失败
+    （拒绝/超时/连不上，屏还在重启或旧系统没让出端口）才继续等。
+    """
     url = "http://%s:%d%s" % (host, BACKEND_PORT, BACKEND_PROBE_PATH)
     deadline = time.time() + timeout_s
     last = "no answer yet"
     while time.time() < deadline:
         try:
             with urllib.request.urlopen(url, timeout=5) as r:
-                if r.status == 200:
-                    return "backend answered at %s" % url
-                last = "http %d" % r.status
+                return "backend answered at %s (http %d)" % (url, r.status)
+        except urllib.error.HTTPError as e:
+            # 4xx/5xx 也是应答：HTTP 服务活着，只是这条路不让匿名看。
+            return "backend answered at %s (http %d)" % (url, e.code)
         except Exception as e:  # device still booting / old system up
             last = str(e)
         time.sleep(poll_s)
