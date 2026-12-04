@@ -88,7 +88,7 @@ import time
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-SCRIPT_VERSION = "0.3.0-dev"
+SCRIPT_VERSION = "0.3.0"
 
 # =====================================================================
 # CONFIG - 现场参数集中区（TODO(sample) 项必须在原厂样机实测后回填）
@@ -288,6 +288,15 @@ STEP_NAMES = {
 
 # =====================================================================
 # 最小 telnet 客户端（只做刷机需要的：协商应答 + 登录 + 跑命令）
+#
+# 真机行为（第三十三棒复现回填）：屏的 telnetd 连上后先发一串 IAC
+# 协商（DO ECHO / DO NAWS / WILL ECHO / WILL SGA），等客户端逐条
+# 回应了才发登录横幅；协商与横幅都可能被 TCP 切成任意碎片，横幅
+# 距协商回应可达秒级。读法因此必须是流式的：协商解析状态跨 recv
+# 块保持（半条协商不许吞、不许漏答），普通数据累积进缓冲，等待
+# 一律按总截止时间算——块间空档（一次 recv 超时）不是失败，只是
+# 数据还没到。旧读法按块解析协商、且发现探针把 0.5 秒的块间空档
+# 当致命错误，真机上发现必 NONE（第三十三棒实测复现）。
 # =====================================================================
 
 IAC, DO, DONT, WILL, WONT, SB, SE = 255, 253, 254, 251, 252, 250, 240
@@ -303,46 +312,65 @@ class Telnet:
         self.sock.settimeout(timeout)
         self.buf = b""
         self.timeout = timeout
+        # 协商解析状态（跨 recv 块保持）：0 普通数据 / 1 已见 IAC /
+        # 2 已见 IAC+命令、等选项字节 / 3 子协商内 / 4 子协商内见 IAC
+        self._iac_state = 0
+        self._iac_cmd = 0
+
+    def _feed(self, data):
+        """消费一段原始字节：协商序列逐条应答并剥离（DO->WONT、
+        WILL->DONT；DONT/WONT 不回，防应答打转；子协商整段吞掉），
+        转义的 IAC IAC 还原成一个 0xff 数据字节，其余字节累积进
+        self.buf。半条协商留在状态里等下一块，绝不吞字节。"""
+        out = bytearray()
+        for b in data:
+            st = self._iac_state
+            if st == 0:
+                if b == IAC:
+                    self._iac_state = 1
+                else:
+                    out.append(b)
+            elif st == 1:
+                if b == IAC:
+                    out.append(IAC)
+                    self._iac_state = 0
+                elif b in (DO, DONT, WILL, WONT):
+                    self._iac_cmd = b
+                    self._iac_state = 2
+                elif b == SB:
+                    self._iac_state = 3
+                else:
+                    self._iac_state = 0    # 两字节命令，无应答
+            elif st == 2:
+                if self._iac_cmd == DO:
+                    self.sock.sendall(bytes([IAC, WONT, b]))
+                elif self._iac_cmd == WILL:
+                    self.sock.sendall(bytes([IAC, DONT, b]))
+                self._iac_state = 0
+            elif st == 3:
+                if b == IAC:
+                    self._iac_state = 4
+            else:  # st == 4：子协商里的 IAC 之后
+                self._iac_state = 0 if b == SE else 3
+        self.buf += bytes(out)
 
     def _fill(self, timeout):
+        """读一段（至多等 timeout 秒）。读到任何字节（哪怕只是协商
+        字节）返回 True；超时无字节返回 False——不算失败，调用方按
+        自己的总截止时间决定去留；连接被关 -> TelnetError。"""
         self.sock.settimeout(timeout)
         try:
             data = self.sock.recv(4096)
         except socket.timeout:
-            raise TelnetError("read timeout")
+            return False
         if not data:
             raise TelnetError("connection closed by device")
-        # strip / answer telnet negotiation
-        out = bytearray()
-        i = 0
-        while i < len(data):
-            b = data[i]
-            if b == IAC and i + 1 < len(data):
-                cmd = data[i + 1]
-                if cmd == IAC:
-                    out.append(IAC)
-                    i += 2
-                    continue
-                if cmd in (DO, DONT, WILL, WONT) and i + 2 < len(data):
-                    opt = data[i + 2]
-                    if cmd == DO:
-                        self.sock.sendall(bytes([IAC, WONT, opt]))
-                    elif cmd == WILL:
-                        self.sock.sendall(bytes([IAC, DONT, opt]))
-                    i += 3
-                    continue
-                if cmd == SB:
-                    j = data.find(bytes([IAC, SE]), i)
-                    i = len(data) if j < 0 else j + 2
-                    continue
-                i += 2
-                continue
-            out.append(b)
-            i += 1
-        self.buf += bytes(out)
+        self._feed(data)
+        return True
 
     def read_until(self, pattern, timeout=None):
-        """pattern: compiled bytes regex. Returns (match, text_before)."""
+        """pattern: compiled bytes regex. Returns (match, text_before)。
+        等到总截止时间为止，块间空档不提前判失败。"""
         deadline = time.time() + (timeout or self.timeout)
         while True:
             m = pattern.search(self.buf)
@@ -354,6 +382,22 @@ class Telnet:
             if left <= 0:
                 raise TelnetError("timeout waiting for %r" % pattern.pattern)
             self._fill(left)
+
+    def wait_for(self, needle, timeout):
+        """等 needle（bytes）出现在输入流里：出现返回 True；总截止
+        时间内没出现、或连接断开，返回 False（不抛异常）。发现探针
+        的问候语前置过滤用它——慢设备、碎片横幅都不许被块间空档
+        误杀（旧探针 0.5 秒一读、超时即断，真机必 NONE）。"""
+        deadline = time.time() + timeout
+        while needle not in self.buf:
+            left = deadline - time.time()
+            if left <= 0:
+                return False
+            try:
+                self._fill(left)
+            except TelnetError:
+                return False
+        return True
 
     def send_line(self, line):
         self.sock.sendall(line.encode("utf-8", "replace") + b"\r\n")
@@ -523,7 +567,15 @@ def _load_split_payload():
                     raise PreflightFail("payload has unsafe "
                                         "path: %s" % m.name)
                 if m.isdir() or m.isfile():
-                    tf.extract(m, dest)
+                    try:
+                        # filter="data"：与上面的逐条目路径检查同向
+                        # 的第二道关（剥离绝对路径/穿越/设备文件），
+                        # 且让 3.12+ 不再打 DeprecationWarning。
+                        tf.extract(m, dest, filter="data")
+                    except TypeError:
+                        # 没有 filter 参数的老 Python（<3.12）：上面
+                        # 的逐条目路径检查仍在原样把关，不放宽。
+                        tf.extract(m, dest)
     except PreflightFail:
         raise
     except Exception as e:
@@ -1298,13 +1350,9 @@ def _probe_candidate(ip, port, signature, attempts, want_model,
     try:
         if signature:
             sig = signature.encode("utf-8", "replace")
-            deadline = time.time() + 3
-            while sig not in tn.buf and time.time() < deadline:
-                try:
-                    tn._fill(0.5)
-                except TelnetError:
-                    break
-            if sig not in tn.buf:
+            # 真机先协商、回应后才发横幅且可达秒级延迟：按总截止
+            # 时间等（wait_for），不许把块间空档当失败。
+            if not tn.wait_for(sig, 6):
                 return None
         model = ""
         logged = False
@@ -1436,8 +1484,9 @@ def main(argv=None):
     except PreflightFail as e:
         print("STEP 0 FAIL %s" % e)
         return 2
-    print("PREFLIGHT OK 全部输入已在开跑前收齐（确认刷机 / telnet 凭据 / "
-          "第 4 步二次确认）；接下来五步全程不再停顿")
+    print("PREFLIGHT OK 全部输入已在开跑前收齐（确认刷机 / "
+          "第 4 步二次确认；telnet 凭据由脚本内置处理，无需用户"
+          "输入）；接下来五步全程不再停顿")
 
     override = None
     if args.expect_json:
@@ -1504,7 +1553,7 @@ def main(argv=None):
                   "on %s (port %d)" % (", ".join(networks), args.port))
             print("STEP 0 FAIL auto-discovery found no device - check "
                   "the screen is on, on the same LAN, then rerun or "
-                  "pass --host")
+                  "pass --host - 请把这一行原样报告给用户")
             return 2
         if len(found) > 1:
             print("DISCOVERY FOUND %d devices: %s"
