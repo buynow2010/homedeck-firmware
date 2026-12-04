@@ -417,7 +417,18 @@ class Telnet:
         # 横幅/提示符不保证以换行收尾（终端回显关着时提示符就贴在
         # 哨兵前面），空行先把残行收掉，__HD_READY__ 必在独立行，
         # 行首锚定的正则才命得中。
-        self.send_line("echo; echo __HD_READY__")
+        # 第三十五棒：同一行里先关终端回显（stty -echo）。真机
+        # tty 登录后默认带回显，长命令的回显会被终端在约 72 列
+        # 处折行（偶带空格），回显跨多行后任何「剥首行回显」的
+        # 解析假设都会碎（主代理真机实证：model 输出被解析成回
+        # 显命令行本身、ioctrl 的 md5 被解析成折行尾巴「_rc」）。
+        # 合一条发：这行自己的回显只出现一次（敲下时回显还开
+        # 着）、不影响 READY 行首锚定；stty 生效后字节流只剩
+        # 「# 输出\r\n# 」（提示符+输出+提示符），run() 按这个世
+        # 界解析。stty 缺失/失败不许拖垮登录：2>/dev/null 压掉
+        # 报错、`;` 链照常走到 READY，回显仍开的世界由 run()
+        # 的折行回显剥离兜底（见 run() 注释）。
+        self.send_line("stty -echo 2>/dev/null; echo; echo __HD_READY__")
         self.read_until(re.compile(rb"(?m)^__HD_READY__\s*$"), timeout=20)
 
     def run(self, cmd, timeout=30):
@@ -433,16 +444,72 @@ class Telnet:
         # （如命令自己动了终端设置），match 起点之前就是完整输
         # 出、残行不丢不串。回显的命令行里只有 `__HD_END_$` 字
         # 面（$ 不是数字），不会误命中。
-        self.send_line("%s; __hd_rc=$?; echo; echo __HD_END_$__hd_rc" % cmd)
+        sent = "%s; __hd_rc=$?; echo; echo __HD_END_$__hd_rc" % cmd
+        self.send_line(sent)
         m, text = self.read_until(
             re.compile(rb"__HD_END_(\d+)[ \t]*\r?\n"), timeout=timeout)
         rc = int(m.group(1))
         out = text.decode("utf-8", "replace")
-        # drop the echoed command line (first line) if present
-        lines = out.splitlines()
-        if lines and ("__HD_END_" in lines[0] or lines[0].strip() == cmd):
+        return rc, self._parse_output(out, sent)
+
+    @staticmethod
+    def _strip_echo(text, sent):
+        """text 以「刚发出的整行命令的回显」开头时，把回显剥掉
+        返回剩余文本；不像回显 -> None。
+
+        回显形态（第三十五棒，按 login() 关回显后的两个世界）：
+        - 回显仍开（stty 缺失/失败的兜底世界）：终端先打提示符
+          `# `，再回显整行；长行在约 72 列处被折行——折点插入
+          \r\n、偶带一个空格。逐字比对时跳过这些折行字节即可
+          对齐（命令行自身的空格是 sent 的一部分、按字面比
+          对，不会被误跳）。
+        - 剥完后紧跟的那个换行是回显的行尾，一并去掉。
+        """
+        i = 2 if text.startswith("# ") else 0
+        j = 0
+        while j < len(sent):
+            if i >= len(text):
+                return None
+            if text[i] == sent[j]:
+                i += 1
+                j += 1
+            elif text[i] in "\r\n":
+                i += 1                       # 折行字节
+            elif text[i] == " " and sent[j] != " " \
+                    and i + 1 < len(text) and text[i + 1] == sent[j]:
+                i += 1                       # 折点偶带的空格
+            else:
+                return None
+        rest = text[i:]
+        if rest.startswith("\r\n"):
+            rest = rest[2:]
+        elif rest[:1] in ("\r", "\n"):
+            rest = rest[1:]
+        return rest
+
+    @staticmethod
+    def _parse_output(out, sent):
+        """哨兵之前的文本 -> 命令输出（第三十五棒重做）。
+
+        主世界（login 已 stty -echo）：流里只有提示符与输出，
+        形如 `# 结果\r\n# ` 在哨兵处被切开后剩下 `# 结果\r\n`
+        ——剥掉行首那一个 `# ` 提示符即是输出。兜底世界（回显
+        仍开）：先试 _strip_echo 剥掉整行回显（带折行容错），
+        剥不动再按提示符剥。两种都落空时原样保留（最后统一
+        strip），宁可多留不可错杀输出。另：login 的 READY 若
+        因折行回显假命中而残留一行 __HD_READY__ 在输出头部，
+        在这里丢掉。第 34 棒的粘连哨兵/无尾换行处理在
+        read_until 的切分层，本层不动、不得回归。
+        """
+        rest = Telnet._strip_echo(out, sent)
+        if rest is None:
+            rest = out
+            if rest.startswith("# "):
+                rest = rest[2:]
+        lines = rest.splitlines()
+        if lines and lines[0].strip() == "__HD_READY__":
             lines = lines[1:]
-        return rc, "\n".join(lines).strip()
+        return "\n".join(lines).strip()
 
 
 # =====================================================================
@@ -649,9 +716,21 @@ def _run_probes(tn, probes):
     return got
 
 
+def _hash_of(text, length):
+    """从命令输出里提取一个独立的 length 位十六进制哈希串：
+    两侧不能再挨着十六进制字符（64 位 sha256 不会被误截成
+    32 位 md5）。找不到返回空串，调用方按「没读到」处理，
+    绝不拿脏值比对。"""
+    m = re.search(r"(?<![0-9a-fA-F])[0-9a-fA-F]{%d}(?![0-9a-fA-F])"
+                  % length, text or "")
+    return m.group(0).lower() if m else ""
+
+
 def _md5_of(probe_out):
-    parts = probe_out.split()
-    return parts[0].lower() if parts else ""
+    """从探针输出里提取 md5（第三十五棒加固）：旧实现假设整
+    段输出第一个词就是哈希行，输出里混进提示符/折行回显尾
+    巴（如「_rc」）时就会把尾巴当哈希，改为按形态提取。"""
+    return _hash_of(probe_out, 32)
 
 
 def match_batch(got, override):
@@ -871,8 +950,8 @@ def _remote_md5(tn, rp):
         rc, out = tn.run("md5sum %s 2>/dev/null" % rp)
     except TelnetError:
         return None
-    if rc == 0 and out.split():
-        return out.split()[0].lower()
+    if rc == 0:
+        return _md5_of(out) or None
     return None
 
 
@@ -993,14 +1072,14 @@ def step3_push(tn, payload_dir, files, pc_ip_holder, ctx):
             # hash check on device: sha256sum preferred, md5sum fallback
             want_sha = sha256_hex(data)
             rc, out = tn.run("sha256sum %s 2>/dev/null" % rp)
-            got = out.split()[0] if rc == 0 and out.split() else None
-            if got is not None:
-                if got.lower() != want_sha:
+            got = _hash_of(out, 64) if rc == 0 else ""
+            if got:
+                if got != want_sha:
                     raise Fail(3, "sha256 mismatch for %s" % rel)
             else:
                 rc, out = tn.run("md5sum %s 2>/dev/null" % rp)
-                got = out.split()[0] if rc == 0 and out.split() else None
-                if got is None or got.lower() != want_md5:
+                got = _md5_of(out) if rc == 0 else ""
+                if not got or got != want_md5:
                     raise Fail(3, "md5 mismatch for %s" % rel)
             pushed += 1
         # executables in the slot must be runnable
