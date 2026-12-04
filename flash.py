@@ -945,11 +945,67 @@ def step1_identify(tn, override, boot_md5_map):
 
 
 def _proc_alive(tn, name):
-    """进程存在性（只观察，绝不启停）：pidof 优先，/proc comm 兜底。"""
+    """进程存在性（只观察，绝不启停）：三路判据，任一命中即活。
+
+    第一路 pidof + /proc comm 精确匹配——只对二进制进程成立：
+    comm 是 exec 的文件名，与 pidof 同口径。
+    第二路 /proc cmdline（第三十七棒）：脚本形态的进程 comm 永远
+    是解释器名（喂狗 gpio83feed 在真机上是 `sh
+    /data/nxhome/gpio83feed.sh`，PID 181、comm=`sh`），第一路对
+    它永远是瞎的——第四轮真机模拟 STEP 2 就死在这里（喂狗活着
+    却报 not found）。故再扫一遍 cmdline：某进程的某个 argv 词元
+    的 basename 等于 name（或 name + ".sh"，脚本以路径被解释器
+    拉起时词元是脚本全路径）即算活；判读在本地做（见
+    _parse_proc_dump），设备侧只负责转储。
+    防自命中两道：① 转储命令先 `echo HDSELF $$` 报出执行转储的
+    shell 自己的 PID，判读时整行排除该 PID 的进程——探测命令的
+    文本若以任何形式出现在某个进程的 cmdline 里，也只会出现在
+    探测者自己名下；② argv 按词元逐个比 basename，`-c` 字符串
+    之类「整段文本里提到 name」的词元 basename 不等于 name，
+    不算命中。"""
     rc, _out = tn.run("pidof %s 2>/dev/null || "
                       "for p in /proc/[0-9]*/comm; do cat $p 2>/dev/null; "
                       "done | grep -x %s" % (name, name))
-    return rc == 0
+    if rc == 0:
+        return True
+    rc, out = tn.run("echo HDSELF $$; "
+                     "for p in /proc/[0-9]*; do "
+                     "echo \"P ${p#/proc/}\"; "
+                     "echo \"C $(cat $p/comm 2>/dev/null)\"; "
+                     "tr '\\0' '\\n' < $p/cmdline 2>/dev/null "
+                     "| sed 's/^/A /'; done")
+    if rc != 0:
+        return False
+    return _parse_proc_dump(out, name)
+
+
+def _parse_proc_dump(out, name):
+    """_proc_alive 第二路的本地判读（纯函数，可单测）。
+
+    转储格式（每行一条）：`HDSELF <pid>` 一行（探测 shell 自身，
+    整行排除）、`P <pid>` 进程头、`C <comm>`、`A <argv 词元>`
+    若干。命中条件：comm 精确等于 name，或某 argv 词元的
+    basename 等于 name / name + ".sh"。HDSELF 那个 PID 名下的
+    comm 与词元一律不算（防探测自命中）。"""
+    self_pid = None
+    cur_pid = None
+    for line in out.splitlines():
+        if line.startswith("HDSELF "):
+            parts = line.split()
+            if len(parts) == 2:
+                self_pid = parts[1]
+        elif line.startswith("P "):
+            cur_pid = line[2:].strip()
+        elif cur_pid is None or cur_pid == self_pid:
+            continue
+        elif line.startswith("C "):
+            if line[2:].strip() == name:
+                return True
+        elif line.startswith("A "):
+            base = line[2:].strip().rsplit("/", 1)[-1]
+            if base == name or base == name + ".sh":
+                return True
+    return False
 
 
 def step2_environment(tn, payload_bytes, ctx):
